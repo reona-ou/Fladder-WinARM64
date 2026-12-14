@@ -67,7 +67,16 @@ jobs:
           }
 
           $upstreamVer = $upstreamTag.TrimStart('v', 'V')
-          $existingTags = @(& gh release list --limit 100 --json tagName --jq '.[].tagName' 2>$null)
+          $existingTags = @()
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $relTagsOut = & gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName' 2>$null
+          $relExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $global:LASTEXITCODE = 0
+          if ($relExit -eq 0 -and $relTagsOut) {
+            $existingTags = @($relTagsOut)
+          }
           $maxRev = 0
           $escaped = [Regex]::Escape($upstreamTag)
           foreach ($t in $existingTags) {
@@ -179,16 +188,20 @@ jobs:
         run: |
           $upstreamTag = "${{ steps.meta.outputs.upstream_tag }}"
           $title = "[Patch Conflict] Failed applying patches to DonutWare/Fladder $upstreamTag"
-          $existing = & gh issue list --state open --search $title --json number --jq '.[0].number // empty'
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $existing = & gh issue list --repo "${{ github.repository }}" --state open --search $title --json number --jq '.[0].number // empty' 2>$null
+          $ErrorActionPreference = $prevEap
+          $global:LASTEXITCODE = 0
           if ([string]::IsNullOrWhiteSpace($existing)) {
             $body = if (Test-Path "patch_conflict.log") {
-              "Automated ARM64 build for upstream ``$upstreamTag`` failed during ``apply-patches.ps1``.``n``n``````text``n" + (Get-Content -Raw "patch_conflict.log") + "``n```````n`nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              "Automated ARM64 build for upstream ``$upstreamTag`` failed during ``apply-patches.ps1``.`n`n" + '```text' + "`n" + (Get-Content -Raw "patch_conflict.log") + "`n" + '```' + "`n`nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             } else {
               "Automated ARM64 build for upstream ``$upstreamTag`` failed during ``apply-patches.ps1``.`n`nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             }
             $bodyFile = "issue_body.md"
             Set-Content -Path $bodyFile -Value $body -Encoding UTF8
-            & gh issue create --title $title --body-file $bodyFile
+            & gh issue create --repo "${{ github.repository }}" --title $title --body-file $bodyFile
           }
 
       - name: Test and build Rust updater.exe (ARM64)
@@ -206,6 +219,7 @@ jobs:
           Push-Location "upstream"
           try {
             flutter pub get
+            if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed ($LASTEXITCODE)" }
             & pwsh -File "..\wrapper\scripts\patch-pub-plugins.ps1" -UpstreamDir "."
             flutter build windows --release `
               --build-number=${{ github.run_number }} `
@@ -214,6 +228,7 @@ jobs:
               --dart-define=ARM64_BUILD_VERSION=${{ steps.meta.outputs.full_version }} `
               --dart-define=ARM64_UPSTREAM_TAG=${{ steps.meta.outputs.upstream_tag }} `
               --dart-define=ARM64_DEFAULT_MDK=true
+            if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed ($LASTEXITCODE)" }
           }
           finally {
             Pop-Location
@@ -294,6 +309,7 @@ jobs:
           Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
 
           & gh release create $releaseTag $zipPath "manifest.json" `
+            --repo "${{ github.repository }}" `
             --title "Fladder Windows ARM64 $fullVersion" `
             --notes-file "release_notes.md"
 
