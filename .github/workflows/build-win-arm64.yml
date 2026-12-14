@@ -279,15 +279,15 @@ jobs:
           $sha256 = "${{ steps.pkg.outputs.sha256 }}"
           $zipPath = "${{ steps.pkg.outputs.zip_path }}"
 
-          $notes = @"
-Native Windows ARM64 build of [DonutWare/Fladder](https://github.com/DonutWare/Fladder) ``$upstreamTag`` (``$fullVersion``).
-
-### Verification
-- All ``.exe`` and ``.dll`` binaries verified as ``IMAGE_FILE_MACHINE_ARM64 (0xAA64)`` via ``scripts/verify-arm64.ps1``.
-- Portable ZIP SHA256: ``$sha256``
-
-### Upstream Changelog
-"@
+          $notes = @(
+            "Native Windows ARM64 build of [DonutWare/Fladder](https://github.com/DonutWare/Fladder) ``$upstreamTag`` (``$fullVersion``)."
+            ""
+            "### Verification"
+            "- All ``.exe`` and ``.dll`` binaries verified as ``IMAGE_FILE_MACHINE_ARM64 (0xAA64)`` via ``scripts/verify-arm64.ps1``."
+            "- Portable ZIP SHA256: ``$sha256``"
+            ""
+            "### Upstream Changelog"
+          ) -join "`n"
           if (Test-Path "changelog_upstream.md") {
             $notes += "`n" + (Get-Content -Raw "changelog_upstream.md")
           }
