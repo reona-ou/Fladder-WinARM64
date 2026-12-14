@@ -1,6 +1,6 @@
 {
-  "upstream_tag": "",
-  "release_tag": "",
-  "version": "",
-  "updated_at": ""
+  "upstream_tag": "v0.12.1",
+  "release_tag": "v0.12.1-arm64.1",
+  "version": "0.12.1+arm64.1",
+  "updated_at": "2026-12-14T13:39:33Z"
 }
