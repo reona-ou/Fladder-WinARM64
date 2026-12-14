@@ -1,0 +1,20 @@
+[package]
+name = "updater"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native Windows ARM64 atomic self-updater for Fladder-WinARM64"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "updater"
+path = "src/main.rs"
+
+[dependencies]
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

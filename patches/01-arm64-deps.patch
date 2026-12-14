@@ -1,0 +1,28 @@
+diff --git a/lib/models/settings/video_player_settings.dart b/lib/models/settings/video_player_settings.dart
+index 15bbb16..57c2e8d 100644
+--- a/lib/models/settings/video_player_settings.dart
++++ b/lib/models/settings/video_player_settings.dart
+@@ -195,6 +195,10 @@ enum PlayerOptions {
+   static PlayerOptions get platformDefaults {
+     if (leanBackMode) return PlayerOptions.nativePlayer;
+     if (kIsWeb) return PlayerOptions.libMPV;
++    if (const bool.fromEnvironment('ARM64_DEFAULT_MDK') &&
++        defaultTargetPlatform == TargetPlatform.windows) {
++      return PlayerOptions.libMDK;
++    }
+     return switch (defaultTargetPlatform) {
+       _ => PlayerOptions.libMPV,
+     };
+diff --git a/windows/CMakeLists.txt b/windows/CMakeLists.txt
+index 4065267..7ec8dad 100644
+--- a/windows/CMakeLists.txt
++++ b/windows/CMakeLists.txt
+@@ -30,7 +30,7 @@ set(CMAKE_C_FLAGS_PROFILE "${CMAKE_C_FLAGS_RELEASE}")
+ set(CMAKE_CXX_FLAGS_PROFILE "${CMAKE_CXX_FLAGS_RELEASE}")
+ 
+ # Use Unicode for all projects.
+-add_definitions(-DUNICODE -D_UNICODE)
++add_definitions(-DUNICODE -D_UNICODE -D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+ 
+ # Compilation settings that should be applied to most targets.
+ #

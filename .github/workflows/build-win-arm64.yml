@@ -1,0 +1,325 @@
+name: Build Fladder Windows ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream DonutWare/Fladder tag (leave empty for latest release)'
+        required: false
+        default: ''
+        type: string
+      include_updater:
+        description: 'Inject ARM64 overlay, hook patch, and Rust updater.exe'
+        required: false
+        default: 'true'
+        type: boolean
+      dry_run:
+        description: 'Build and verify PE headers without publishing a GitHub Release'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build-win-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-win-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout wrapper repository
+        uses: actions/checkout@v4
+        with:
+          path: wrapper
+
+      - name: Resolve upstream release metadata and target version
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:INPUT_REF)) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/DonutWare/Fladder/releases/latest" -Headers @{ "User-Agent" = "Fladder-WinARM64-CI" }
+            $upstreamTag = $rel.tag_name
+            $upstreamNotes = $rel.body
+          }
+          else {
+            $upstreamTag = $env:INPUT_REF.Trim()
+            try {
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/DonutWare/Fladder/releases/tags/$upstreamTag" -Headers @{ "User-Agent" = "Fladder-WinARM64-CI" }
+              $upstreamNotes = $rel.body
+            }
+            catch {
+              $upstreamNotes = "Built from DonutWare/Fladder ref $upstreamTag."
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($upstreamTag)) {
+            throw "Could not resolve upstream tag."
+          }
+
+          $upstreamVer = $upstreamTag.TrimStart('v', 'V')
+          $existingTags = @(& gh release list --limit 100 --json tagName --jq '.[].tagName' 2>$null)
+          $maxRev = 0
+          $escaped = [Regex]::Escape($upstreamTag)
+          foreach ($t in $existingTags) {
+            if ($t -match "^${escaped}-arm64\.(\d+)$") {
+              $revNum = [int]$Matches[1]
+              if ($revNum -gt $maxRev) { $maxRev = $revNum }
+            }
+          }
+          $nextRev = $maxRev + 1
+          $releaseTag = "${upstreamTag}-arm64.${nextRev}"
+          $fullVersion = "${upstreamVer}+arm64.${nextRev}"
+          $assetName = "Fladder-${upstreamVer}-windows-arm64-portable.zip"
+
+          Set-Content -Path "changelog_upstream.md" -Value $upstreamNotes -Encoding UTF8
+
+          "upstream_tag=$upstreamTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "upstream_version=$upstreamVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_version=$fullVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asset_name=$assetName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Target: upstream=$upstreamTag, release=$releaseTag, version=$fullVersion"
+
+      - name: Clone upstream DonutWare/Fladder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone https://github.com/DonutWare/Fladder.git --branch "${{ steps.meta.outputs.upstream_tag }}" --depth 1 upstream
+
+      - name: Read Flutter version from upstream .fvmrc
+        id: flutter_ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fvmPath = "upstream\.fvmrc"
+          if (-not (Test-Path $fvmPath)) {
+            throw "upstream\.fvmrc not found"
+          }
+          $fvm = Get-Content -Raw $fvmPath | ConvertFrom-Json
+          $ver = $fvm.flutter
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "Could not parse flutter version from .fvmrc"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Upstream Flutter version: $ver"
+
+      - name: Cache Flutter SDK (Windows ARM64)
+        id: cache_flutter
+        uses: actions/cache@v4
+        with:
+          path: C:\flutter
+          key: flutter-win-arm64-${{ steps.flutter_ver.outputs.version }}
+
+      - name: Cache Dart Pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Pub\Cache
+          key: pub-win-arm64-${{ steps.flutter_ver.outputs.version }}-${{ hashFiles('upstream/pubspec.lock') }}
+          restore-keys: |
+            pub-win-arm64-${{ steps.flutter_ver.outputs.version }}-
+
+      - name: Bootstrap native Windows ARM64 Flutter SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.flutter_ver.outputs.version }}"
+          if (-not (Test-Path "C:\flutter\bin\flutter.bat")) {
+            if (Test-Path "C:\flutter") {
+              Remove-Item -Recurse -Force "C:\flutter"
+            }
+            git clone https://github.com/flutter/flutter.git --branch $ver --depth 1 C:\flutter
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\flutter\bin"
+          $env:PATH = "C:\flutter\bin;$env:PATH"
+          flutter config --no-analytics --enable-windows-desktop
+          flutter doctor -v
+
+      - name: Setup Rust ARM64 target (for plugins and updater.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile "$env:TEMP\rustup-init.exe" -UseBasicParsing
+            & "$env:TEMP\rustup-init.exe" -y --default-toolchain stable --default-host aarch64-pc-windows-msvc
+            Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup target add aarch64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Apply ARM64 overlay and patches
+        id: apply_patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $includeUpdater = "${{ inputs.include_updater }}" -eq "true"
+          if ($includeUpdater) {
+            & pwsh -File "wrapper\scripts\apply-patches.ps1" -UpstreamDir "upstream" -RepoRoot "wrapper" -ConflictLogPath "patch_conflict.log"
+          }
+          else {
+            & pwsh -File "wrapper\scripts\apply-patches.ps1" -UpstreamDir "upstream" -RepoRoot "wrapper" -SkipOverlay -SkipPatches
+          }
+
+      - name: Report patch conflict via GitHub Issue
+        if: failure() && steps.apply_patches.outcome == 'failure'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $upstreamTag = "${{ steps.meta.outputs.upstream_tag }}"
+          $title = "[Patch Conflict] Failed applying patches to DonutWare/Fladder $upstreamTag"
+          $existing = & gh issue list --state open --search $title --json number --jq '.[0].number // empty'
+          if ([string]::IsNullOrWhiteSpace($existing)) {
+            $body = if (Test-Path "patch_conflict.log") {
+              "Automated ARM64 build for upstream ``$upstreamTag`` failed during ``apply-patches.ps1``.``n``n``````text``n" + (Get-Content -Raw "patch_conflict.log") + "``n```````n`nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            } else {
+              "Automated ARM64 build for upstream ``$upstreamTag`` failed during ``apply-patches.ps1``.`n`nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+            $bodyFile = "issue_body.md"
+            Set-Content -Path $bodyFile -Value $body -Encoding UTF8
+            & gh issue create --title $title --body-file $bodyFile
+          }
+
+      - name: Test and build Rust updater.exe (ARM64)
+        if: inputs.include_updater == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path "wrapper\updater\Cargo.toml"
+          cargo build --manifest-path "wrapper\updater\Cargo.toml" --release --target aarch64-pc-windows-msvc
+
+      - name: Build Fladder Windows ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location "upstream"
+          try {
+            flutter pub get
+            & pwsh -File "..\wrapper\scripts\patch-pub-plugins.ps1" -UpstreamDir "."
+            flutter build windows --release `
+              --build-number=${{ github.run_number }} `
+              --dart-define=ARM64_REPO_OWNER=${{ github.repository_owner }} `
+              --dart-define=ARM64_REPO_NAME=${{ github.event.repository.name }} `
+              --dart-define=ARM64_BUILD_VERSION=${{ steps.meta.outputs.full_version }} `
+              --dart-define=ARM64_UPSTREAM_TAG=${{ steps.meta.outputs.upstream_tag }} `
+              --dart-define=ARM64_DEFAULT_MDK=true
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Bundle updater.exe and audit/fix ARM64 DLLs
+        shell: pwsh
+        env:
+          ARM64_MPV_DLL_URL: ${{ vars.ARM64_MPV_DLL_URL }}
+          ARM64_SQLITE_DLL_URL: ${{ vars.ARM64_SQLITE_DLL_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $releaseDir = "upstream\build\windows\arm64\runner\Release"
+          if ("${{ inputs.include_updater }}" -eq "true") {
+            Copy-Item -Path "wrapper\updater\target\aarch64-pc-windows-msvc\release\updater.exe" -Destination (Join-Path $releaseDir "updater.exe") -Force
+          }
+          & pwsh -File "wrapper\scripts\fix-arm64-dlls.ps1" -ReleaseDir $releaseDir
+          & pwsh -File "wrapper\scripts\verify-arm64.ps1" -TargetDir $releaseDir -VerboseList
+
+      - name: Package portable ZIP and generate manifest.json
+        id: pkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $releaseDir = "upstream\build\windows\arm64\runner\Release"
+          $assetName = "${{ steps.meta.outputs.asset_name }}"
+          $releaseTag = "${{ steps.meta.outputs.release_tag }}"
+          $zipPath = Join-Path (Get-Location).Path $assetName
+
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $sha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $changelog = if (Test-Path "changelog_upstream.md") { Get-Content -Raw "changelog_upstream.md" } else { "" }
+
+          $manifest = [ordered]@{
+            version      = "${{ steps.meta.outputs.full_version }}"
+            upstream_tag = "${{ steps.meta.outputs.upstream_tag }}"
+            published_at = $publishedAt
+            asset_name   = $assetName
+            download_url = "${{ github.server_url }}/${{ github.repository }}/releases/download/$releaseTag/$assetName"
+            sha256       = $sha256
+            changelog    = $changelog
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "manifest.json" -Encoding UTF8
+
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "published_at=$publishedAt" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Packaged $assetName (SHA256: $sha256)"
+
+      - name: Publish GitHub Release
+        if: inputs.dry_run != true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseTag = "${{ steps.meta.outputs.release_tag }}"
+          $upstreamTag = "${{ steps.meta.outputs.upstream_tag }}"
+          $fullVersion = "${{ steps.meta.outputs.full_version }}"
+          $sha256 = "${{ steps.pkg.outputs.sha256 }}"
+          $zipPath = "${{ steps.pkg.outputs.zip_path }}"
+
+          $notes = @"
+Native Windows ARM64 build of [DonutWare/Fladder](https://github.com/DonutWare/Fladder) ``$upstreamTag`` (``$fullVersion``).
+
+### Verification
+- All ``.exe`` and ``.dll`` binaries verified as ``IMAGE_FILE_MACHINE_ARM64 (0xAA64)`` via ``scripts/verify-arm64.ps1``.
+- Portable ZIP SHA256: ``$sha256``
+
+### Upstream Changelog
+"@
+          if (Test-Path "changelog_upstream.md") {
+            $notes += "`n" + (Get-Content -Raw "changelog_upstream.md")
+          }
+          Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
+
+          & gh release create $releaseTag $zipPath "manifest.json" `
+            --title "Fladder Windows ARM64 $fullVersion" `
+            --notes-file "release_notes.md"
+
+      - name: Update state.json and push keepalive commit
+        if: inputs.dry_run != true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location "wrapper"
+          try {
+            $state = [ordered]@{
+              upstream_tag = "${{ steps.meta.outputs.upstream_tag }}"
+              release_tag  = "${{ steps.meta.outputs.release_tag }}"
+              version      = "${{ steps.meta.outputs.full_version }}"
+              updated_at   = "${{ steps.pkg.outputs.published_at }}"
+            }
+            $state | ConvertTo-Json -Depth 4 | Set-Content -Path "state.json" -Encoding UTF8
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git diff --cached --quiet
+            if ($LASTEXITCODE -ne 0) {
+              git commit -m "chore: record release ${{ steps.meta.outputs.release_tag }} [skip ci]"
+              git push
+            }
+          }
+          finally {
+            Pop-Location
+          }

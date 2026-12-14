@@ -1,0 +1,26 @@
+# Temporary & agent scratch outputs
+tmp/
+reports/
+*.bak-*
+
+# Upstream checkout & build artifacts
+upstream/
+build/
+dist/
+*.zip
+*.exe
+*.dll
+
+# Rust updater build outputs
+updater/target/
+
+# Secrets & local env
+.env
+.env.*
+*.local.json
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

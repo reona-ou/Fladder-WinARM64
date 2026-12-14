@@ -1,0 +1,76 @@
+name: Check Upstream Fladder Release
+
+on:
+  schedule:
+    # Check upstream every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Trigger ARM64 build even if upstream tag matches latest build'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Checkout wrapper repository
+        uses: actions/checkout@v4
+
+      - name: Check upstream latest release and dispatch build if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_JSON=$(curl -fsSL "https://api.github.com/repos/DonutWare/Fladder/releases/latest")
+          UPSTREAM_TAG=$(echo "$UPSTREAM_JSON" | jq -r '.tag_name // empty')
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "::error::Failed to resolve upstream latest release tag"
+            exit 1
+          fi
+          echo "Upstream latest tag: $UPSTREAM_TAG"
+
+          CURRENT_UPSTREAM_TAG=""
+          if [ -f state.json ]; then
+            CURRENT_UPSTREAM_TAG=$(jq -r '.upstream_tag // empty' state.json)
+          fi
+          if [ -z "$CURRENT_UPSTREAM_TAG" ]; then
+            LATEST_REL_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty' || true)
+            CURRENT_UPSTREAM_TAG="${LATEST_REL_TAG%%-arm64.*}"
+          fi
+          echo "Last built upstream tag: ${CURRENT_UPSTREAM_TAG:-<none>}"
+
+          if [ "$UPSTREAM_TAG" != "$CURRENT_UPSTREAM_TAG" ] || [ "$FORCE_REBUILD" = "true" ]; then
+            echo "Triggering build-win-arm64.yml for $UPSTREAM_TAG..."
+            gh workflow run build-win-arm64.yml -f "upstream_ref=$UPSTREAM_TAG"
+            exit 0
+          fi
+
+          # Prevent GitHub from disabling scheduled workflows after 60 days of repository inactivity.
+          LAST_COMMIT_TS=$(git log -1 --format=%ct || echo 0)
+          NOW_TS=$(date +%s)
+          AGE_DAYS=$(( (NOW_TS - LAST_COMMIT_TS) / 86400 ))
+          echo "Repository last commit age: ${AGE_DAYS} day(s)"
+
+          if [ "$AGE_DAYS" -ge 45 ]; then
+            echo "Running 45-day schedule keepalive commit on state.json..."
+            TMP_STATE=$(mktemp)
+            jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.updated_at = $now' state.json > "$TMP_STATE"
+            mv "$TMP_STATE" state.json
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: schedule keepalive [skip ci]"
+              git push
+            fi
+          fi
